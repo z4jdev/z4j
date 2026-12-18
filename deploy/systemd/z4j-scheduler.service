@@ -9,7 +9,7 @@
 
 [Unit]
 Description=z4j-scheduler (schedule firing, PostgreSQL leader election)
-Documentation=https://docs.z4j.com/schedulers/z4j-scheduler/
+Documentation=https://z4j.dev/docs/schedulers/z4j-scheduler/
 After=network-online.target z4j-brain.service
 Wants=network-online.target
 

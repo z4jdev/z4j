@@ -93,7 +93,7 @@ export function AgentConnectGuide({ slug }: { slug: string }) {
           Installing the packages is the first step. Add the startup hooks for
           your worker using the{" "}
           <a
-            href={`https://docs.z4j.com/engines/${engine}/`}
+            href={`https://z4j.dev/docs/engines/${engine}/`}
             target="_blank"
             rel="noreferrer"
             className="text-primary underline"
@@ -103,7 +103,7 @@ export function AgentConnectGuide({ slug }: { slug: string }) {
           </a>{" "}
           and{" "}
           <a
-            href={`https://docs.z4j.com/frameworks/${framework}/`}
+            href={`https://z4j.dev/docs/frameworks/${framework}/`}
             target="_blank"
             rel="noreferrer"
             className="text-primary underline"

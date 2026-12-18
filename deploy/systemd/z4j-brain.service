@@ -8,7 +8,7 @@
 
 [Unit]
 Description=z4j brain (REST API, dashboard, agent WebSocket plane)
-Documentation=https://docs.z4j.com/guides/self-hosting/
+Documentation=https://z4j.dev/docs/guides/self-hosting/
 After=network-online.target
 Wants=network-online.target
 

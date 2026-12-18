@@ -1,5 +1,5 @@
 /**
- * api.demo.ts -- in-browser mock-fetch interceptor for demo.z4j.com.
+ * api.demo.ts -- in-browser mock-fetch interceptor for demo.z4j.dev.
  *
  * Loaded ONLY when the SPA was built with VITE_Z4J_DEMO_MODE=true
  * (see scripts/build-demo.mjs and the conditional import in api.ts).
@@ -411,7 +411,7 @@ const ROUTES: RouteHandler[] = [
   },
 
   // v1.6: Live Activity Feed. Cross-project audit-log timeline.
-  // Demo data is a seeded snapshot; live polling on demo.z4j.com
+  // Demo data is a seeded snapshot; live polling on demo.z4j.dev
   // returns the same N rows on every refresh which is fine because
   // the visitor's session is short and the page renders rich content
   // immediately. (Round 4 Frontend H1.)
@@ -966,7 +966,7 @@ export async function demoFetch(
   const request = new Request(
     input instanceof Request
       ? input
-      : url.startsWith("http") ? url : `http://demo.z4j.com${url}`,
+      : url.startsWith("http") ? url : `http://demo.z4j.dev${url}`,
     init,
   );
   const method = request.method.toUpperCase();

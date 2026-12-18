@@ -1,6 +1,6 @@
 # z4j Helm chart
 
-Deploys the [z4j](https://z4j.com) brain (REST API, dashboard and the agent
+Deploys the [z4j](https://z4j.dev) brain (REST API, dashboard and the agent
 WebSocket plane) into a Kubernetes cluster, with the standalone
 `z4j-scheduler` companion and a bundled evaluation PostgreSQL as opt-in
 components. Everything runs from the one published image, `z4jdev/z4j`;

@@ -991,6 +991,41 @@ def _inspect_function_definitions(
     return digest
 
 
+_DUMP_LITERAL = r"'(?:[^']++|'')*+'"
+_DUMP_TEXT_ELEMENT = rf"\(({_DUMP_LITERAL}::character varying)\)::text"
+_DUMP_RULE_TOKEN = re.compile(
+    # Consume quoted text before looking for WHERE or a comparison. Leave the
+    # rest of the line alone at other quoting forms or comments.
+    rf"""{_DUMP_LITERAL}|"(?:[^"]++|"")*+"|"""
+    r"""(?:\b[Ee]'|[$'"]|--|/\*).*|"""
+    r" WHERE |\b(?P<operator>ANY|ALL) \(ARRAY\["
+    rf"(?P<items>{_DUMP_TEXT_ELEMENT}(?:, {_DUMP_TEXT_ELEMENT})*)\]\)"
+)
+
+
+def _normalize_dump_array_casts(line: str, object_type: str) -> str:
+    """Restore the migration spelling when a reload moves the cast onto each literal."""
+
+    # A function body can contain a whole line of DDL inside a quoted string.
+    if object_type not in {"TABLE", "CONSTRAINT", "INDEX"} or " (ARRAY[" not in line:
+        return line
+    sql = line.lstrip()
+    in_predicate = sql.startswith("CONSTRAINT ")
+    if not in_predicate and not sql.startswith(("CREATE INDEX ", "CREATE UNIQUE INDEX ")):
+        return line
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal in_predicate
+        if match[0] == " WHERE ":
+            in_predicate = True
+        if not in_predicate or not match["operator"]:
+            return match[0]
+        items = ", ".join(re.findall(_DUMP_TEXT_ELEMENT, match["items"]))
+        return f"{match['operator']} ((ARRAY[{items}])::text[])"
+
+    return _DUMP_RULE_TOKEN.sub(replace, line)
+
+
 def _inspect_schema_definitions(
     pg_restore: _Tool,
     archive: Path,
@@ -1034,7 +1069,7 @@ def _inspect_schema_definitions(
             return
         normalized: list[str] = []
         for line in block_lines:
-            canonical_line = " ".join(line.split())
+            canonical_line = " ".join(_normalize_dump_array_casts(line, object_type).split())
             if (
                 not canonical_line
                 or canonical_line.startswith("--")

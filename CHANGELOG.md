@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.13.3 (2026-12-17)
+
+- A PostgreSQL database that was restored once can be backed up and restored
+  again. The restore's schema check reads the spelling PostgreSQL uses after
+  a reload as the same schema, so later backups of that database are no
+  longer refused at restore time, and a backup restores onto it. Backups
+  already taken from such a database restore with this release.
+- Sentry works with sentry-sdk 3, which a fresh install of the `sentry` extra
+  picks. The brain gives sentry-sdk 2 and 3 each the options that line
+  accepts, with the same defaults and scrubbing, instead of logging
+  `sentry_sdk.init failed` and running without Sentry. On sentry-sdk 3 each
+  span is scrubbed on its own, request bodies, SQL query parameters and the
+  user's identity and address stay out even with PII on, and the profiles
+  rate is drawn once per brain process. On both lines, error events no
+  longer carry the bound values SQLAlchemy and PostgreSQL quote when a
+  statement fails on a constraint.
+
 ## 1.13.2 (2026-10-29)
 
 - Security: a sign-in that skips the two-factor code on a remembered device no

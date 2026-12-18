@@ -3,7 +3,7 @@
 This is the policy published with the standalone `z4j` brain repository. It
 mirrors the canonical root `SECURITY.md` in the release source; the detailed
 product threat model is published at
-[docs.z4j.com](https://docs.z4j.com/security/threat-model/).
+[z4j.dev/docs](https://z4j.dev/docs/security/threat-model/).
 
 ## Reporting a vulnerability
 

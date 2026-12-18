@@ -279,7 +279,7 @@ function LoginPage() {
               </code>
               ). Click Sign in to continue. No real account, no real services.{" "}
               <a
-                href="https://z4j.com/install/"
+                href="https://z4j.dev/install/"
                 target="_blank"
                 rel="noopener"
                 className="font-semibold underline decoration-1 underline-offset-2 hover:decoration-2"

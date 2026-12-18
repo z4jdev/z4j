@@ -24,7 +24,7 @@ describe("demo request identity", () => {
   });
 
   it("preserves a Request object's POST method and login body", async () => {
-    const request = new Request("https://demo.z4j.com/api/v1/auth/login", {
+    const request = new Request("https://demo.z4j.dev/api/v1/auth/login", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ email: "request@example.com" }),
@@ -35,7 +35,7 @@ describe("demo request identity", () => {
   });
 
   it("applies explicit init overrides to a Request object", async () => {
-    const request = new Request("https://demo.z4j.com/api/v1/auth/login", {
+    const request = new Request("https://demo.z4j.dev/api/v1/auth/login", {
       method: "PUT",
       body: JSON.stringify({ email: "original@example.com" }),
     });
@@ -51,7 +51,7 @@ describe("demo request identity", () => {
     const response = new Response("asset");
     const fetch = vi.fn(async () => response);
     vi.stubGlobal("fetch", fetch);
-    const request = new Request("https://demo.z4j.com/demo-data/sample.json");
+    const request = new Request("https://demo.z4j.dev/demo-data/sample.json");
     const init = { cache: "no-store" } as const;
     expect(await demoFetch(request, init)).toBe(response);
     expect(fetch).toHaveBeenCalledWith(request, init);

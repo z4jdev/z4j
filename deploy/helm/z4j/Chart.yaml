@@ -12,10 +12,10 @@ type: application
 # wave. Both lines are release carriers: ``make stamp-version`` rewrites
 # them and scripts/check-version-carriers.py refuses a release in which
 # either disagrees with VERSION.
-version: "1.13.2"
-appVersion: "1.13.2"
+version: "1.13.3"
+appVersion: "1.13.3"
 kubeVersion: ">=1.28.0-0"
-home: https://z4j.com
+home: https://z4j.dev
 sources:
   - https://github.com/z4jdev/z4j
 maintainers:
@@ -28,4 +28,4 @@ keywords:
   - celery
   - control-plane
   - python
-icon: https://z4j.com/icon.png
+icon: https://z4j.dev/icon.png

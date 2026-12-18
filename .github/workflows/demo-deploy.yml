@@ -1,6 +1,6 @@
 name: demo-deploy
 
-# Builds the demo.z4j.com SPA and checks the Cloudflare Pages tree it would
+# Builds the demo.z4j.dev SPA and checks the Cloudflare Pages tree it would
 # ship. It NEVER deploys: no step talks to Cloudflare and no Cloudflare
 # credential is referenced. A deploy token on this repository would be an
 # unattended production deploy past every release gate, so none is wanted.
@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   build-and-check-demo:
-    name: Build and check demo.z4j.com (never deploys)
+    name: Build and check demo.z4j.dev (never deploys)
     runs-on: ubuntu-24.04
     steps:
       # Nothing here pushes, so the checkout keeps no token on disk.

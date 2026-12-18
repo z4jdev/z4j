@@ -108,7 +108,7 @@ if (result.status !== 0) {
 // but a future vite.config.ts edit, plugin, or operator override
 // could still produce maps -- this catches that at build time rather
 // than at deploy time when the maps would already be reachable on
-// demo.z4j.com. The check covers ALL nested directories (assets/,
+// demo.z4j.dev. The check covers ALL nested directories (assets/,
 // etc.), not just the top level.
 function* walkForMaps(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -209,7 +209,7 @@ await writeFile(
 // application mode: every unmatched path gets index.html with 200, and
 // _headers still applies to the request path. A missing hashed chunk
 // therefore came back as 200 text/html with `immutable, max-age=31536000`,
-// which is what took demo.z4j.com down: a chunk requested during the upload
+// which is what took demo.z4j.dev down: a chunk requested during the upload
 // window had the fallback HTML pinned at the edge for a year (in the
 // browser-shaped cache variant only, so curl looked healthy), and every
 // later visitor got HTML where a module was expected:
@@ -248,7 +248,7 @@ await writeFile(resolve(dashboardRoot, "dist-demo/_redirects"), redirects);
 // introduces an outbound fetch / WebSocket / image / script load
 // to anywhere except this origin, the browser refuses it. Reset
 // demo and every other UI control are now physically incapable
-// of reaching any server other than demo.z4j.com's static-asset
+// of reaching any server other than demo.z4j.dev's static-asset
 // surface.
 //
 // What's allowed:
@@ -263,7 +263,7 @@ await writeFile(resolve(dashboardRoot, "dist-demo/_redirects"), redirects);
 //   img-src 'self' data:            -- bundled SVG + data URIs
 //   font-src 'self' data:           -- bundled fonts + data URIs
 //   connect-src 'self'              -- fetch/XHR/WS to this origin only
-//   frame-ancestors 'none'          -- nobody can iframe demo.z4j.com
+//   frame-ancestors 'none'          -- nobody can iframe demo.z4j.dev
 //   base-uri 'self'                 -- no <base> hijack
 //   form-action 'self'              -- no off-origin form posts
 //
@@ -285,7 +285,7 @@ await writeFile(resolve(dashboardRoot, "dist-demo/_redirects"), redirects);
 // which invalidates the sha256 in the CSP below and gets that script
 // blocked as well.
 //
-// This bit us on demo.z4j.com: the same build worked on
+// This bit us on demo.z4j.dev: the same build worked on
 // *.pages.dev (which bypasses zone settings) and was blank on the
 // custom domain. ``data-cfasync="false"`` is Cloudflare's documented
 // opt-out and Rocket Loader leaves those tags untouched, so the build
@@ -348,7 +348,7 @@ await copyFile(indexHtmlPath, resolve(dashboardRoot, "dist-demo/404.html"));
 
 // `no-transform` on the HTML: the Cloudflare zone injects an inline JavaScript
 // detections bootstrap (a fresh Ray ID and timestamp per request, so no CSP
-// hash can ever match it) and the Web Analytics beacon into demo.z4j.com
+// hash can ever match it) and the Web Analytics beacon into demo.z4j.dev
 // pages, and the CSP blocks both, leaving two console errors. Cloudflare
 // injects neither into a response carrying `Cache-Control: no-transform`.
 // /static/* and /demo-data/* detach that value and restate their own, so
@@ -386,7 +386,7 @@ console.log(
 
 // Re-read the finished dist-demo/ and hold it to the same rules, so a step
 // moved out of order, or a file Pages would silently ignore, fails the build
-// here instead of breaking demo.z4j.com.
+// here instead of breaking demo.z4j.dev.
 const pagesViolations = await validateDemoPagesDist(distDemoPath, { csp });
 if (pagesViolations.length > 0) {
   console.error(

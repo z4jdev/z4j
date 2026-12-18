@@ -844,7 +844,7 @@ class Settings(BaseSettings):
     argon2_parallelism: int = Field(default=4, ge=1, le=16)
     #: Minimum allowed password length. 1.6.5 advisory F4 raises the
     #: default from 8 to 12 to match the docs and the password-policy
-    #: page on docs.z4j.com. Existing passwords are grandfathered; the
+    #: page on z4j.dev/docs. Existing passwords are grandfathered; the
     #: policy only runs on write paths (signup, change-password,
     #: reset). Operators with strict compliance needs raise this
     #: further; minimum 8 is the floor (NIST 800-63B floor for

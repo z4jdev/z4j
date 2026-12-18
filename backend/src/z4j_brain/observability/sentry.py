@@ -385,14 +385,64 @@ def _scrub_inline_urls(text: str) -> str:
     return _INLINE_URL_RE.sub(_sub_any, _PATH_TOKEN_HOST_RE.sub(_sub, text))
 
 
+#: The text of a failed SQL statement's error carries the values bound to it.
+#: SQLAlchemy appends ``[parameters: ...]``, and asyncpg names a value it could
+#: not encode, ``invalid input for query argument $1: ...``. PostgreSQL's
+#: detail quotes the key or the row that failed, after ``DETAIL:`` at the start
+#: of a line in a driver's message, and on its own as the value of
+#: SQLAlchemy's asyncpg adapter exception (``Key (email)=(...) already
+#: exists.``, ``Failing row contains (...).``), which a log line may quote
+#: anywhere. A logged line escapes its newlines, so a literal ``\n`` also
+#: counts as a line start. A quoted column name may hold a newline.
+_SQL_VALUES_RE: re.Pattern[str] = re.compile(
+    r"(\[parameters: |invalid input for query argument \$\d+[^:\n]*:)"
+    r"|(?:^|(?<=\n)|(?<=\\n))(DETAIL:)(?=\s)"
+    r"|(?<!\w)(Key \([\s\S]{0,256}?\)=\(|Failing row contains \()",
+)
+
+
+def _scrub_sql_values(text: str) -> str:
+    """Cut a failed statement's error text where it first quotes a value.
+
+    Everything from there on goes: the values (one may hold a newline, or a
+    line that looks like the driver's own), and what follows them. The URL
+    passes that run next split a text at its ``?``, ``#``, ``&`` and ``=``;
+    with a value gone they would split the text after it differently, so
+    that text goes too, and the text before is left exactly as it was. The
+    statement's first line, with the constraint that failed, stays.
+    """
+    match = _SQL_VALUES_RE.search(text)
+    if match is None:
+        return text
+    head = text[: match.start()]
+    lead = match.group(1) or match.group(2) or match.group(3)
+    if lead.startswith("[parameters"):
+        cut = f"[parameters: {_REDACTED}]"
+    elif lead.startswith("Key"):
+        cut = f"Key {_REDACTED}"
+    elif lead.startswith("Failing"):
+        cut = f"Failing row contains {_REDACTED}"
+    else:
+        cut = f"{lead} {_REDACTED}"
+    # When the text's only query began after the cut, the whole-string pass
+    # rebuilt it as a URL, which also joins its lines; a ``?`` left behind
+    # keeps that, so a URL the join completed is still found.
+    if "?" not in head and _scrub_url(text) != text:
+        cut += "?_"
+    return head + cut
+
+
 def _scrub_text(text: str) -> str:
-    """Scrub a free-form message: the whole-string pass, then every URL in it.
+    """Scrub a free-form message: bound SQL values, the whole-string pass,
+    then every URL in it.
 
     An unhandled request error reaches Sentry as a log event whose message is
     the rendered traceback, so a webhook URL sits inside a longer string that
-    the whole-string pass alone does not take apart.
+    the whole-string pass alone does not take apart. The SQL pass runs first:
+    the whole-string pass reads a statement's ``?`` placeholder as the start
+    of a query string and re-encodes what follows it.
     """
-    return _scrub_inline_urls(_scrub_url(text))
+    return _scrub_inline_urls(_scrub_url(_scrub_sql_values(text)))
 
 
 def _scrub_env_mapping(env: Any) -> Any:
@@ -643,9 +693,7 @@ def scrub_event(  # noqa: PLR0912, PLR0915  event redaction dispatch
                 if not isinstance(entry, dict):
                     continue
                 if isinstance(entry.get("value"), str):
-                    entry["value"] = _scrub_inline_urls(
-                        _scrub_url(entry["value"]),
-                    )
+                    entry["value"] = _scrub_text(entry["value"])
                 st = entry.get("stacktrace")
                 if isinstance(st, dict):
                     st["frames"] = _scrub_stacktrace_frames(st.get("frames"))
@@ -684,6 +732,244 @@ def scrub_event(  # noqa: PLR0912, PLR0915  event redaction dispatch
         event["transaction"] = _scrub_inline_urls(_scrub_url(tx))
 
     return event
+
+
+#: Span attribute prefixes that carry one HTTP header per attribute
+#: (OpenTelemetry names, which the 3.x SDK uses): the header name is
+#: the rest of the key.
+_SPAN_HEADER_PREFIXES: tuple[str, ...] = (
+    "http.request.header.",
+    "http.response.header.",
+)
+
+#: Span attribute prefixes that carry a request or response body. The
+#: 2.x path strips ``request.data`` wholesale, PII setting or not.
+_SPAN_BODY_PREFIXES: tuple[str, ...] = (
+    "http.request.body",
+    "http.response.body",
+)
+
+#: Span attributes that identify the user or the client address. The 2.x
+#: path strips ``user.email``, ``user.username`` and ``user.ip_address``
+#: even when PII is on; ``user.id`` stays for issue grouping.
+_SPAN_IDENTITY_KEYS: frozenset[str] = frozenset(
+    {
+        "user.email",
+        "user.name",
+        "user.username",
+        "user.full_name",
+        "user.ip_address",
+        "client.address",
+    }
+)
+
+#: Span attributes replaced whole: the identity keys above, and the URL
+#: fragment, which an OAuth implicit flow fills with a token and which
+#: ``_scrub_url`` drops from a URL.
+_SPAN_REDACTED_KEYS: frozenset[str] = _SPAN_IDENTITY_KEYS | {"url.fragment"}
+
+
+#: The URL part of the only redaction marker this module writes in place
+#: of a URL: ``<scheme>://<host>/[REDACTED by z4j]``, with no userinfo
+#: and the marker spelled exactly as written.
+_MARKER_URL_RE: re.Pattern[str] = re.compile(r"(?i:https?)://[^/?#\s@]+/\[REDACTED")
+
+
+def _is_redaction_marker(match: re.Match[str]) -> bool:
+    """True when a URL match is a redaction marker this module wrote: a
+    scheme and host, then ``/[REDACTED`` and the `` by z4j]`` a URL cannot
+    hold, since a space ends it."""
+    return _MARKER_URL_RE.fullmatch(match.group(0)) is not None and match.string.startswith(
+        " by z4j]", match.end()
+    )
+
+
+def _redact_token_host_url(match: re.Match[str]) -> str:
+    """A URL naming a token-in-path host becomes its scheme and host."""
+    if _is_redaction_marker(match):
+        return match.group(0)
+    return f"{match.group(0).split(':', 1)[0]}://{match.group(1)}/[REDACTED by z4j]"
+
+
+def _scrub_span_url(match: re.Match[str]) -> str:
+    """One URL in a span's text, without its fragment, through
+    ``_scrub_url``; a redaction marker is left as it is."""
+    if _is_redaction_marker(match):
+        return match.group(0)
+    return _scrub_url(match.group(0).split("#", 1)[0])
+
+
+def _scrub_span_text(text: str) -> str:
+    """Scrub a span's text as ``_scrub_inline_urls`` scrubs free text, with
+    three differences: every URL loses its fragment, which ``_scrub_url``
+    keeps on a URL without a query; a URL whose own path starts like the
+    redaction marker is scrubbed too; and a URL that cannot be parsed takes
+    the whole value with it, since ``_scrub_url`` returns such a URL
+    unchanged, query token and all."""
+    for match in _INLINE_URL_RE.finditer(text):
+        try:
+            urlsplit(match.group(0)).hostname  # noqa: B018 - parse check only
+        except ValueError:
+            return _REDACTED
+    text = _PATH_TOKEN_HOST_RE.sub(_redact_token_host_url, text)
+    return _INLINE_URL_RE.sub(_scrub_span_url, text)
+
+
+def _scrub_span_value(value: Any) -> Any:
+    """URL-scrub a span attribute value: a string, or a list of strings."""
+    if isinstance(value, str):
+        return _scrub_span_text(value)
+    if isinstance(value, list):
+        return [_scrub_span_text(item) if isinstance(item, str) else item for item in value]
+    return value
+
+
+def scrub_span(span: dict[str, Any], hint: Any = None) -> dict[str, Any]:
+    """``before_send_span`` hook for sentry-sdk 3.x.
+
+    3.x has no transactions: a span is shipped on its own, with its name
+    (an outbound HTTP span is named ``<METHOD> <url>``) and flat
+    ``attributes``, and ``before_send_transaction`` no longer exists.
+    This applies to a span what :func:`scrub_event` applies to a
+    transaction: URL and query attributes, every URL inside any other
+    attribute (``sentry.segment.name`` repeats a root span's name),
+    header attributes, bodies, the user's identity and address, and the
+    value-key walk. The SDK keeps the ORIGINAL span when a hook raises,
+    so a failure here returns a span with nothing in it rather than
+    raising.
+    """
+    try:
+        name = span.get("name")
+        if isinstance(name, str):
+            span["name"] = _scrub_span_text(name)
+        attributes = span.get("attributes")
+        if isinstance(attributes, dict):
+            _scrub_url_data(attributes)
+            for key in list(attributes):
+                lowered = key.lower() if isinstance(key, str) else ""
+                if lowered in _SPAN_REDACTED_KEYS or lowered.startswith(_SPAN_BODY_PREFIXES):
+                    attributes[key] = _REDACTED
+                    continue
+                if any(
+                    lowered.startswith(prefix) and lowered[len(prefix) :] in _SENSITIVE_HEADERS
+                    for prefix in _SPAN_HEADER_PREFIXES
+                ):
+                    attributes[key] = _REDACTED
+                    continue
+                attributes[key] = _scrub_span_value(attributes[key])
+            span["attributes"] = _redact_mapping(attributes)
+    except Exception:
+        logger.warning(
+            "z4j observability.sentry: scrubbing a span failed; the span "
+            "is sent without its name or attributes",
+            exc_info=True,
+        )
+        return {"name": _REDACTED, "attributes": {}}
+    return span
+
+
+def _drop_log(log: Any, hint: Any = None) -> None:
+    """``before_send_log`` hook for sentry-sdk 3.x: no Sentry log is sent."""
+    del log, hint
+
+
+def _sdk_major(sentry_sdk: Any) -> int:
+    """Major version of the imported SDK. An unreadable version counts as
+    2, the option set this module was written against."""
+    try:
+        return int(str(sentry_sdk.VERSION).split(".", 1)[0])
+    except (AttributeError, ValueError):
+        return 2
+
+
+def _sdk_options(
+    settings: Any,
+    *,
+    major: int,
+    dsn: str,
+    environment: str | None,
+    release: str | None,
+) -> dict[str, Any]:
+    """The ``sentry_sdk.init`` keywords for SDK major version ``major``.
+
+    3.0 raises ``TypeError: Unknown option`` for an option it removed, so
+    one keyword set cannot serve both lines. Everything the operator can
+    set keeps its meaning on both: the tracing and profiling rates, PII
+    off unless asked for, no local variables, the scrubbing hooks, and
+    stack traces on messages.
+    """
+    traces_rate = float(getattr(settings, "sentry_traces_sample_rate", 0.0))
+    profiles_rate = float(getattr(settings, "sentry_profiles_sample_rate", 0.0))
+    send_pii = bool(getattr(settings, "sentry_send_default_pii", False))
+    options: dict[str, Any] = {
+        "dsn": dsn,
+        "environment": environment,
+        "release": release,
+        "traces_sample_rate": traces_rate,
+        "before_send": scrub_event,
+        "attach_stacktrace": True,
+    }
+    if major < 3:
+        options.update(
+            profiles_sample_rate=profiles_rate,
+            send_default_pii=send_pii,
+            # ``before_send`` never sees transactions; without this
+            # hook a traced request ships its headers and outbound
+            # span URLs unredacted.
+            before_send_transaction=scrub_event,
+            include_local_variables=False,
+            # integrations are not enumerated: the FastAPI integration
+            # picks itself up via ``starlette`` auto-discovery and the
+            # LoggingIntegration ships by default, which turns
+            # ``logger.exception(...)`` into a Sentry event.
+        )
+        return options
+
+    from sentry_sdk.integrations.logging import LoggingIntegration
+
+    # ``send_default_pii``, ``include_local_variables``,
+    # ``profiles_sample_rate`` and ``before_send_transaction`` are gone in
+    # 3.x. Profiling runs only inside a sampled trace, and the operator's
+    # rate (0.0 is off) is drawn once per process, the closest 3.x match of
+    # the transaction profiler.
+    # Bodies and SQL parameters stay off even with PII on: the 2.x path
+    # strips bodies and records no parameters.
+    data_collection: dict[str, Any] = {
+        "stack_frame_variables": False,
+        "http_bodies": [],
+        "database_query_data": False,
+    }
+    if not send_pii:
+        data_collection.update(
+            user_info=False,
+            cookies={"mode": "off"},
+            url_query_params={"mode": "off"},
+            queues=False,
+            graphql={"document": False, "variables": False},
+            gen_ai={"inputs": False, "outputs": False},
+            mcp={"inputs": False, "outputs": False},
+        )
+    options.update(
+        profile_session_sample_rate=profiles_rate,
+        profile_lifecycle="trace",
+        data_collection=data_collection,
+        before_send_span=scrub_span,
+        # Nothing here scrubs a Sentry log, so none is sent: the logging
+        # integration below ships none, and this drops any other.
+        before_send_log=_drop_log,
+        # 3.x enables no logging integration by itself, and the one it
+        # builds ships every log record as a Sentry log, which no hook
+        # here scrubs. Same behaviour as 2.x: errors become events,
+        # records at INFO and above become breadcrumbs, no log shipping.
+        integrations=[
+            LoggingIntegration(
+                level=None,
+                event_level=logging.ERROR,
+                breadcrumb_level=logging.INFO,
+            ),
+        ],
+    )
+    return options
 
 
 def init_sentry(settings: Any) -> bool:
@@ -729,33 +1015,13 @@ def init_sentry(settings: Any) -> bool:
 
     try:
         sentry_sdk.init(
-            dsn=dsn_value,
-            environment=environment,
-            release=release,
-            traces_sample_rate=float(
-                getattr(settings, "sentry_traces_sample_rate", 0.0),
+            **_sdk_options(
+                settings,
+                major=_sdk_major(sentry_sdk),
+                dsn=dsn_value,
+                environment=environment,
+                release=release,
             ),
-            profiles_sample_rate=float(
-                getattr(settings, "sentry_profiles_sample_rate", 0.0),
-            ),
-            send_default_pii=bool(
-                getattr(settings, "sentry_send_default_pii", False),
-            ),
-            before_send=scrub_event,
-            # ``before_send`` never sees transactions; without this
-            # hook a traced request ships its headers and outbound
-            # span URLs unredacted.
-            before_send_transaction=scrub_event,
-            # The SDK's FastAPI integration picks itself up via the
-            # ``starlette`` auto-discovery, so we do not enumerate
-            # integrations here -- letting Sentry handle the version
-            # matrix is more robust across SDK upgrades.
-            attach_stacktrace=True,
-            include_local_variables=False,
-            # We log via stdlib logging; the LoggingIntegration ships by
-            # default and turns ``logger.exception(...)`` into a Sentry
-            # event. Operators who do not want that flip it off through
-            # the SDK's own knobs; we do not override here.
         )
     except Exception:
         logger.warning(
@@ -811,4 +1077,5 @@ __all__ = [
     "_reset_for_tests",
     "init_sentry",
     "scrub_event",
+    "scrub_span",
 ]

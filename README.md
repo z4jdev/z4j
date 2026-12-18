@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://z4j.com">
+  <a href="https://z4j.dev">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/z4jdev/.github/main/profile/assets/hero-dark.png">
       <img alt="z4j, the open-source control plane for Python task queues: Celery, RQ, Dramatiq, Huey, arq and taskiq in one dashboard" src="https://raw.githubusercontent.com/z4jdev/.github/main/profile/assets/hero-light.png" width="100%">
@@ -8,13 +8,13 @@
 </p>
 
 <p align="center">
-  <a href="https://demo.z4j.com"><b>Live demo</b></a>
+  <a href="https://demo.z4j.dev"><b>Live demo</b></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://docs.z4j.com"><b>Documentation</b></a>
+  <a href="https://z4j.dev/docs/"><b>Documentation</b></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://docs.z4j.com/getting-started/install/"><b>Install guide</b></a>
+  <a href="https://z4j.dev/docs/getting-started/install/"><b>Install guide</b></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://z4j.com"><b>Website</b></a>
+  <a href="https://z4j.dev"><b>Website</b></a>
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/z4jdev"><b>All packages</b></a>
 </p>
@@ -24,7 +24,7 @@
   <a href="https://pypi.org/project/z4j/"><img alt="Python" src="https://img.shields.io/pypi/pyversions/z4j?color=2F5DF5"></a>
   <a href="https://hub.docker.com/r/z4jdev/z4j"><img alt="Docker pulls" src="https://img.shields.io/docker/pulls/z4jdev/z4j?label=docker%20pulls&color=2F5DF5"></a>
   <a href="https://github.com/z4jdev/z4j/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/pypi/l/z4j?color=19B394"></a>
-  <a href="https://docs.z4j.com/security/disclosure/"><img alt="Supply chain" src="https://img.shields.io/badge/supply%20chain-SBOM%20%2B%20cosign-19B394"></a>
+  <a href="https://z4j.dev/docs/security/disclosure/"><img alt="Supply chain" src="https://img.shields.io/badge/supply%20chain-SBOM%20%2B%20cosign-19B394"></a>
 </p>
 
 <br>
@@ -46,7 +46,7 @@ pip install z4j
 z4j serve          # http://localhost:7700, prints a one-time setup URL
 ```
 
-<a href="https://demo.z4j.com">
+<a href="https://demo.z4j.dev">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/z4jdev/.github/main/profile/assets/shot-overview-dark.png">
     <img alt="Project overview in the z4j dashboard: tasks, failure rate, agents and workers, tasks by state, schedules needing attention and recent tasks" src="https://raw.githubusercontent.com/z4jdev/.github/main/profile/assets/shot-overview-light.png" width="100%">
@@ -183,7 +183,7 @@ obligations that apply to your deployment.
 
 ## Try the live demo (no install)
 
-[**demo.z4j.com**](https://demo.z4j.com) is the dashboard SPA
+[**demo.z4j.dev**](https://demo.z4j.dev) is the dashboard SPA
 running in your browser against pre-baked fake data. One click on
 the pre-filled login lands you in a populated control plane with
 four sample projects: Celery + celery-beat (small healthy starter),
@@ -246,9 +246,9 @@ in the install guide.
 
 The `z4jdev/z4j` image is multi-arch and signed keylessly with cosign, with
 Compose stacks for SQLite and PostgreSQL in the
-[Docker guide](https://docs.z4j.com/guides/docker/). The Helm chart is
+[Docker guide](https://z4j.dev/docs/guides/docker/). The Helm chart is
 published as an OCI artifact; the
-[Kubernetes guide](https://docs.z4j.com/guides/kubernetes/) covers the
+[Kubernetes guide](https://z4j.dev/docs/guides/kubernetes/) covers the
 production values:
 
 ```bash
@@ -260,7 +260,7 @@ helm install z4j oci://ghcr.io/z4jdev/charts/z4j --namespace z4j --create-namesp
 Brain: Python 3.11+, PostgreSQL 18.3+ recommended (minimum 17), or
 bundled SQLite.
 
-Every adapter pulled through the `[django,celery]` / `[fastapi,arq]` / etc. extras carries its own framework / engine version floor. Full per-adapter matrix at <https://docs.z4j.com/reference/compatibility/>.
+Every adapter pulled through the `[django,celery]` / `[fastapi,arq]` / etc. extras carries its own framework / engine version floor. Full per-adapter matrix at <https://z4j.dev/docs/reference/compatibility/>.
 
 ## Release integrity
 
@@ -268,12 +268,12 @@ Every PyPI release of every z4j package has a CycloneDX SBOM of its locked
 dependency closure attached to its GitHub Release. The Docker image carries
 build provenance and an SPDX SBOM attestation, and each published Helm chart
 digest is signed. The verify commands are in the
-[disclosure policy](https://docs.z4j.com/security/disclosure/).
+[disclosure policy](https://z4j.dev/docs/security/disclosure/).
 
 ## Documentation
 
-Full docs at [docs.z4j.com](https://docs.z4j.com). The install guide at
-[docs.z4j.com/getting-started/install/](https://docs.z4j.com/getting-started/install/)
+Full docs at [z4j.dev/docs](https://z4j.dev/docs/). The install guide at
+[z4j.dev/docs/getting-started/install/](https://z4j.dev/docs/getting-started/install/)
 covers all three paths (pip-SQLite, Docker-SQLite, Docker-Postgres).
 
 ## License
@@ -286,8 +286,8 @@ Commercial licenses available; contact licensing@z4j.com.
 
 ## Links
 
-- Homepage: https://z4j.com
-- Documentation: https://docs.z4j.com
+- Homepage: https://z4j.dev
+- Documentation: https://z4j.dev/docs/
 - PyPI: https://pypi.org/project/z4j/
 - Issues: https://github.com/z4jdev/z4j/issues
 - Changelog: [CHANGELOG.md](https://github.com/z4jdev/z4j/blob/main/CHANGELOG.md)

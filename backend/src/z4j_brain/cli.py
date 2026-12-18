@@ -2870,7 +2870,7 @@ def _run_serve(args: argparse.Namespace) -> int:  # noqa: PLR0912, PLR0915  serv
             "  or unset Z4J_ENVIRONMENT on the local SQLite serve path\n"
             "  to allow production-shaped auto-detection.\n"
             "\n"
-            "  See: https://docs.z4j.com/operations/dev-vs-production",
+            "  See: https://z4j.dev/docs/operations/dev-vs-production",
             file=sys.stderr,
         )
         return 2

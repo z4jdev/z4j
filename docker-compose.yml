@@ -52,7 +52,7 @@
 # PostgreSQL. Treat graduating as a new installation, and do NOT remove the
 # SQLite volume on the assumption its contents were transferred.
 #
-# Full deployment matrix: https://docs.z4j.com/guides/docker/
+# Full deployment matrix: https://z4j.dev/docs/guides/docker/
 
 name: z4j
 
@@ -69,7 +69,7 @@ services:
       dockerfile: Dockerfile
       target: runtime
       args:
-        Z4J_VERSION: ${Z4J_VERSION:-1.13.2}
+        Z4J_VERSION: ${Z4J_VERSION:-1.13.3}
     image: ${Z4J_IMAGE:-z4jdev/z4j:latest}
     container_name: z4j
     environment:
@@ -98,7 +98,7 @@ services:
 
       # --- optional: public URL override ---
       # Leave unset for local-only use; set when behind a reverse proxy
-      # (see docker-compose.caddy.yml or https://docs.z4j.com/guides/docker/).
+      # (see docker-compose.caddy.yml or https://z4j.dev/docs/guides/docker/).
       Z4J_PUBLIC_URL: ${Z4J_PUBLIC_URL:-http://localhost:7700}
 
       # --- optional: reverse proxy ---

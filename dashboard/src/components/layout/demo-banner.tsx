@@ -115,7 +115,7 @@ function DemoBannerInner() {
           <RotateCcw className="size-4" />
         </Button>
         <Button asChild variant="outline">
-          <a href="https://z4j.com/install/" target="_blank" rel="noopener">
+          <a href="https://z4j.dev/install/" target="_blank" rel="noopener">
             Install z4j
           </a>
         </Button>

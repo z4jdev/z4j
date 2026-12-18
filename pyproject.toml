@@ -1,6 +1,6 @@
 [project]
 name = "z4j"
-version = "1.13.2"
+version = "1.13.3"
 description = "z4j -- open-source control plane for Python task infrastructure"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -278,9 +278,9 @@ all = ["z4j[agents,postgres]"]
 z4j = "z4j_brain.cli:main"
 
 [project.urls]
-Homepage = "https://z4j.com"
+Homepage = "https://z4j.dev"
 Source = "https://github.com/z4jdev/z4j"
-Documentation = "https://docs.z4j.com"
+Documentation = "https://z4j.dev/docs/"
 Issues = "https://github.com/z4jdev/z4j/issues"
 Changelog = "https://github.com/z4jdev/z4j/blob/main/CHANGELOG.md"
 

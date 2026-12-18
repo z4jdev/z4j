@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ import asyncpg
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import func, null, select, text
+from sqlalchemy import func, insert, null, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -98,6 +99,13 @@ from z4j_core.schedule_external import (
     external_projection_digest,
     external_snapshot_frame_body,
     external_snapshot_frame_digest,
+)
+
+from tests.integration.conftest import _upgrade_integration_database
+from tests.integration.test_restore_previous_release_head_pg import (
+    _drop_database,
+    _export_brain_environment,
+    _require_pinned_clients,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -924,6 +932,132 @@ async def test_real_pg_restore_rebases_above_target_and_signs_marker(
             )
     finally:
         await verify_database.dispose()
+
+
+async def _restore_and_check_projects(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    archive: Path,
+    expected_slugs: set[str],
+) -> None:
+    monkeypatch.setenv("Z4J_DATABASE_URL", url)
+    result = await asyncio.to_thread(restore_postgres, url, archive)
+    target = postgres_restore_module._parse_target(url)
+    operation_id = uuid.UUID(result["operation_id"])
+    operation_dir = postgres_restore_module._phase_directory(target, operation_id, create=False)
+    assert postgres_restore_module._read_phase(operation_dir / "phase.json")["state"] == "COMPLETE"
+    assert await postgres_restore_module._read_fence(target) is None
+
+    database = DatabaseManager(create_async_engine(url))
+    try:
+        async with database.session() as session:
+            assert set(await session.scalars(select(Project.slug))) == expected_slugs
+            marker = await session.get(AuditLog, uuid.UUID(result["marker_id"]))
+            assert marker is not None
+            assert marker.action == "audit.database_restored"
+            assert marker.target_id == result["operation_id"]
+    finally:
+        await database.dispose()
+
+
+@pytest.fixture
+async def restored_and_fresh_databases(
+    migrated_engine: AsyncEngine,
+    integration_settings: Settings,
+    postgres_admin_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[tuple[Path, Settings]]:
+    """Restore the fixture database once and prepare a second target with the same keys."""
+
+    _require_pinned_clients(monkeypatch)
+    home = tmp_path / "restore-home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("Z4J_HOME", str(home))
+    url = integration_settings.database_url
+    _export_brain_environment(monkeypatch, integration_settings, database_url=url)
+    async with migrated_engine.begin() as connection:
+        await connection.execute(insert(Project).values(slug="original", name="Original"))
+    await migrated_engine.dispose()
+    original = tmp_path / "original.dump"
+    await asyncio.to_thread(backup_postgres, url, original)
+    await _restore_and_check_projects(monkeypatch, url, original, {"original"})
+
+    name = f"z4j_restore_{uuid.uuid4().hex[:12]}"
+    admin = await asyncpg.connect(postgres_admin_url)
+    try:
+        await admin.execute(f'CREATE DATABASE "{name}"')
+    finally:
+        await admin.close()
+    try:
+        fresh_url = make_url(url).set(database=name).render_as_string(hide_password=False)
+        fresh = integration_settings.model_copy(update={"database_url": fresh_url})
+        await _upgrade_integration_database(fresh, "head")
+        yield original, fresh
+    finally:
+        await _drop_database(postgres_admin_url, name)
+
+
+async def test_real_pg_restored_database_is_restore_source_and_target(
+    restored_and_fresh_databases: tuple[Path, Settings],
+    migrated_engine: AsyncEngine,
+    integration_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original, fresh = restored_and_fresh_databases
+    async with migrated_engine.begin() as connection:
+        await connection.execute(insert(Project).values(slug="added", name="Added"))
+    await migrated_engine.dispose()
+    url = integration_settings.database_url
+    reloaded = tmp_path / "reloaded.dump"
+    await asyncio.to_thread(backup_postgres, url, reloaded)
+    await _restore_and_check_projects(
+        monkeypatch, fresh.database_url, reloaded, {"original", "added"}
+    )
+    # The source has the migration spelling. Only the target recovery dump has the other one.
+    await _restore_and_check_projects(monkeypatch, url, original, {"original"})
+
+
+async def test_real_pg_restored_constraint_literal_change_is_refused_before_fence(
+    restored_and_fresh_databases: tuple[Path, Settings],
+    migrated_engine: AsyncEngine,
+    integration_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, fresh = restored_and_fresh_databases
+    async with migrated_engine.begin() as connection:
+        name, definition = (
+            await connection.exec_driver_sql(
+                "SELECT quote_ident(conname), pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conrelid = 'public.schedule_change_log'::regclass "
+                "AND contype = 'c' AND conname LIKE '%ck_schedule_change_log_kind'"
+            )
+        ).one()
+        assert definition.count("'gap'") == 1
+        changed = definition.replace("'gap'", "'skip'")
+        await connection.exec_driver_sql(
+            f"ALTER TABLE public.schedule_change_log DROP CONSTRAINT {name}, "
+            f"ADD CONSTRAINT {name} {changed}"
+        )
+    await migrated_engine.dispose()
+    altered = tmp_path / "altered.dump"
+    await asyncio.to_thread(backup_postgres, integration_settings.database_url, altered)
+
+    url = fresh.database_url
+    monkeypatch.setenv("Z4J_DATABASE_URL", url)
+    before = await authenticated_database_snapshot(url, fresh)
+    fence = mock.AsyncMock(wraps=postgres_restore_module._set_fence)
+    monkeypatch.setattr(postgres_restore_module, "_set_fence", fence)
+    with pytest.raises(
+        postgres_restore_module.DatabaseRestoreRefused, match="static schema definitions"
+    ):
+        await asyncio.to_thread(restore_postgres, url, altered)
+    fence.assert_not_called()
+    assert await authenticated_database_snapshot(url, fresh) == before
+    target = postgres_restore_module._parse_target(url)
+    assert await postgres_restore_module._read_fence(target) is None
 
 
 async def test_real_pg_restore_refuses_altered_executable_before_fence(

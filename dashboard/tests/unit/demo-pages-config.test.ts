@@ -1,5 +1,5 @@
 /**
- * demo.z4j.com is a static Cloudflare Pages site. Pages drops any _redirects
+ * demo.z4j.dev is a static Cloudflare Pages site. Pages drops any _redirects
  * line it rejects without a word, and `wrangler pages deploy` uploads the file
  * unparsed, which is how a _redirects with zero working rules once shipped.
  * These tests pin the generated routing and header files and the validator

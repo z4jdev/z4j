@@ -21,6 +21,8 @@ Pin the load-bearing pieces of the v1.6 optional Sentry surface:
 
 from __future__ import annotations
 
+import logging
+import os
 import secrets
 import sys
 from types import SimpleNamespace
@@ -29,6 +31,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import FastAPI, Request
 from pydantic import SecretStr, ValidationError
 from z4j_brain.domain.notifications import channels
 from z4j_brain.observability import sentry as sentry_mod
@@ -700,6 +703,212 @@ class TestScrubLogentry:
         assert "password=p" not in out["message"]
 
 
+class TestScrubSqlValues:
+    """A failed statement's error text quotes the values bound to it. The
+    texts are the ones SQLAlchemy, sqlite3 and asyncpg produce."""
+
+    SQLITE = (
+        "(sqlite3.IntegrityError) UNIQUE constraint failed: users.email\n"
+        "[SQL: INSERT INTO users (email, note) VALUES (?, ?)]\n"
+        "[parameters: ('alice@example.com', 'a secret note')]\n"
+        "(Background on this error at: https://sqlalche.me/e/20/gkpj)"
+    )
+    ASYNCPG = (
+        "(sqlalchemy.dialects.postgresql.asyncpg.IntegrityError) <class "
+        "'asyncpg.exceptions.UniqueViolationError'>: duplicate key value violates "
+        'unique constraint "users_email_key"\n'
+        "DETAIL:  Key (email)=(alice@example.com) already exists.\n"
+        "[SQL: INSERT INTO users (email, note) VALUES ($1::VARCHAR, $2::VARCHAR)]\n"
+        "[parameters: ('alice@example.com', 'a secret note')]\n"
+        "(Background on this error at: https://sqlalche.me/e/20/gkpj)"
+    )
+
+    @pytest.mark.parametrize("text", [SQLITE, ASYNCPG], ids=["sqlite", "asyncpg"])
+    def test_exception_value_loses_bound_values(self, text: str) -> None:
+        out = scrub_event({"exception": {"values": [{"type": "IntegrityError", "value": text}]}})
+        value = out["exception"]["values"][0]["value"]
+        assert "alice" not in value
+        assert "secret note" not in value
+        assert "constraint" in value
+
+    def test_driver_detail_alone_loses_the_key(self) -> None:
+        """The chained asyncpg exception carries only its own message."""
+        text = (
+            'duplicate key value violates unique constraint "users_email_key"\n'
+            "DETAIL:  Key (email)=(alice@example.com) already exists."
+        )
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        value = out["exception"]["values"][0]["value"]
+        assert "alice" not in value
+        assert value.startswith("duplicate key value violates")
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Key (email)=(alice@example.com) already exists.",
+            'Key (owner_email)=(alice@example.com) is not present in table "users".',
+            "Failing row contains (alice@example.com, 9).",
+        ],
+        ids=["unique", "foreign-key", "check"],
+    )
+    def test_the_asyncpg_adapter_value_is_the_detail_alone(self, text: str) -> None:
+        """SQLAlchemy's asyncpg adapter exception carries PostgreSQL's detail
+        as its whole value, with no ``DETAIL:`` before it."""
+        out = scrub_event(
+            {
+                "exception": {
+                    "values": [
+                        {
+                            "module": "sqlalchemy.dialects.postgresql.asyncpg",
+                            "type": "AsyncAdapt_asyncpg_dbapi.UniqueViolationError",
+                            "value": text,
+                        }
+                    ]
+                }
+            }
+        )
+        assert "alice" not in out["exception"]["values"][0]["value"]
+
+    def test_an_executemany_value_the_driver_could_not_encode(self) -> None:
+        text = (
+            "invalid input for query argument $1 in element #3 of executemany() "
+            "sequence: 'alice@example.com' (an int is required)"
+        )
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        assert "alice" not in out["exception"]["values"][0]["value"]
+
+    def test_a_removed_value_keeps_the_query_boundary(self) -> None:
+        """A value holding ``?`` and a fake ``HINT:`` line: nothing after the
+        value is left for the URL passes to split differently."""
+        text = "DETAIL:  Key (note)=(prefix?x=1\nHINT: x&token=private-value) already exists."
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        assert "private-value" not in out["exception"]["values"][0]["value"]
+
+    @pytest.mark.parametrize(
+        ("text", "secret"),
+        [
+            (
+                "DETAIL: Key (note)=(#?\nHINT: https://hooks.slack.com/services/T0/B0/hook-tok)"
+                " already exists.",
+                "hook-tok",
+            ),
+            (
+                "DETAIL: Key (note)=(?x=1#\nHINT: access_token=private-value) already exists.",
+                "private-value",
+            ),
+            (
+                "DETAIL:  Key (cb)=(https://a/?s=1#f) already exists.\n"
+                "[SQL: SELECT 1] https://hooks.slack.com/services/T0/B0/hook-tok",
+                "hook-tok",
+            ),
+            (
+                "DETAIL:  Key (ch)=(#alerts) already exists.\n"
+                "[SQL: SELECT ?] https://hooks.slack.com/services/T0/B0/hook-tok",
+                "hook-tok",
+            ),
+            (
+                "DETAIL:  Key (n)=(?token=a\nHINT: private-value) already exists.",
+                "private-value",
+            ),
+            (
+                "x\n[parameters: ('?x=1&to\nken=private-value')]",
+                "private-value",
+            ),
+            (
+                "https://example.test\nDETAIL: Key (note)=(?x=1\nHINT: x&token=private-value)"
+                " already exists.",
+                "private-value",
+            ),
+            (
+                "DETAIL: Key (callback)=(https://hooks.slack.com/services/T0/B0/hook"
+                "#code=%73ecret&x=1) already exists.",
+                "%73ecret",
+            ),
+            (
+                "request failed https://hooks.slack.com/services/T0/B0/\nhook-tok\n"
+                "DETAIL:  Key (note)=(?x=1) already exists.",
+                "hook-tok",
+            ),
+            ('Key ("contact\nemail")=(alice@example.com) already exists.', "alice"),
+            ("insert failed: Key (email)=(alice@example.com) already exists.", "alice"),
+        ],
+        ids=[
+            "fragment-then-query",
+            "query-then-fragment",
+            "query-and-fragment-in-value",
+            "fragment-alone-in-value",
+            "sensitive-key-in-value",
+            "key-split-by-a-line",
+            "url-before-the-detail",
+            "fragment-value-like-a-key",
+            "url-joined-across-lines",
+            "newline-in-a-column-name",
+            "detail-quoted-mid-line",
+        ],
+    )
+    def test_what_follows_a_value_goes_with_it(self, text: str, secret: str) -> None:
+        """Text after a removed value would be split differently by the URL
+        passes, so it goes too: whatever they took out of it stays out."""
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        assert secret not in out["exception"]["values"][0]["value"]
+
+    def test_text_before_the_value_is_left_alone(self) -> None:
+        text = (
+            'duplicate key value violates unique constraint "users_email_key"\n'
+            "DETAIL:  Key (email)=(alice@example.com) already exists.\n"
+            "[SQL: INSERT INTO users (email) VALUES ($1::VARCHAR)]"
+        )
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        assert out["exception"]["values"][0]["value"] == (
+            'duplicate key value violates unique constraint "users_email_key"\n'
+            "DETAIL: [REDACTED by z4j]"
+        )
+
+    def test_detail_inside_a_url_does_not_start_a_removal(self) -> None:
+        """``DETAIL:`` in a URL's credentials is not a driver's detail line: the
+        webhook URL is still recognised and its credentials and path go."""
+        text = "request failed https://alice:privateDETAIL:@hooks.slack.com/services/T0/B0/hook-tok"
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        value = out["exception"]["values"][0]["value"]
+        assert "private" not in value
+        assert "hook-tok" not in value
+
+    def test_a_failing_row_with_a_newline_in_a_value(self) -> None:
+        text = (
+            'new row for relation "users" violates check constraint "note_short"\n'
+            "DETAIL:  Failing row contains (alice@example.com, first line\n"
+            "second line of a secret note).\n"
+            "HINT:  shorten it"
+        )
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        value = out["exception"]["values"][0]["value"]
+        assert "alice" not in value
+        assert "secret note" not in value
+        assert value.startswith('new row for relation "users" violates check constraint')
+        assert value.endswith("DETAIL: [REDACTED by z4j]")
+
+    def test_a_value_the_driver_could_not_encode(self) -> None:
+        text = (
+            "(sqlalchemy.dialects.postgresql.asyncpg.Error) <class "
+            "'asyncpg.exceptions.DataError'>: invalid input for query argument $1: "
+            "'alice@example.com' (an int is required)"
+        )
+        out = scrub_event({"exception": {"values": [{"value": text}]}})
+        assert "alice" not in out["exception"]["values"][0]["value"]
+
+    def test_a_logged_error_message_loses_bound_values(self) -> None:
+        event = {
+            "logentry": {
+                "message": "insert failed: %s",
+                "formatted": "insert failed: " + self.SQLITE,
+            },
+            "message": "insert failed: " + self.ASYNCPG,
+        }
+        out = scrub_event(event)
+        assert "alice" not in out["logentry"]["formatted"]
+        assert "alice" not in out["message"]
+
+
 class TestScrubSpanData:
     """Audit M3: span data attributes carry http.url for FastAPI
     server spans; scrub the URL query."""
@@ -916,6 +1125,16 @@ class TestScrubPinnedBreadcrumbs:
         assert 'File "channels.py", line 160' in out["logentry"]["formatted"]
 
 
+def _drop_client(sentry_sdk: Any) -> None:
+    """Close the test's client and unbind it. ``get_global_scope`` is a
+    module function from 2.x releases later than the 2.8.0 floor."""
+    sentry_sdk.get_client().close()
+    get_global_scope = getattr(sentry_sdk, "get_global_scope", None)
+    if get_global_scope is None:
+        get_global_scope = sentry_sdk.Scope.get_global_scope
+    get_global_scope().set_client(None)
+
+
 class TestSentryRealSdk:
     """Drive a real ``sentry_sdk`` client configured by :func:`init_sentry`
     and keep what its transport would send. The Slack dispatcher runs
@@ -929,6 +1148,9 @@ class TestSentryRealSdk:
         sentry_sdk = pytest.importorskip("sentry_sdk")
         from sentry_sdk.integrations.httpx import HttpxIntegration
         from sentry_sdk.transport import Transport
+
+        # 3.x has no transactions: spans are shipped one by one.
+        sdk3 = int(sentry_sdk.VERSION.split(".", 1)[0]) >= 3
 
         class _CapturingTransport(Transport):
             def __init__(self) -> None:
@@ -944,10 +1166,11 @@ class TestSentryRealSdk:
         def _init(**kwargs: Any) -> Any:
             # init_sentry's options as given; capture instead of sending,
             # and patch only httpx rather than every installed library.
+            integrations = [*kwargs.pop("integrations", []), HttpxIntegration()]
             return real_init(
                 **kwargs,
                 transport=transport,
-                integrations=[HttpxIntegration()],
+                integrations=integrations,
                 default_integrations=False,
                 auto_enabling_integrations=False,
             )
@@ -990,7 +1213,19 @@ class TestSentryRealSdk:
                 monkeypatch.setattr(channels, "_shared_client", client)
                 with sentry_sdk.isolation_scope() as scope:
                     scope.add_event_processor(_attach_request)
-                    with sentry_sdk.start_transaction(op="http.server", name="/api/v1/test"):
+                    if sdk3:
+                        trace = sentry_sdk.start_span(
+                            name="/api/v1/test",
+                            attributes={
+                                "http.request.header.x-z4j-signature": "SECRETSIGNATURE",
+                                "url.full": (
+                                    "https://brain.example.com/api/v1/test?token=SECRETQUERY"
+                                ),
+                            },
+                        )
+                    else:
+                        trace = sentry_sdk.start_transaction(op="http.server", name="/api/v1/test")
+                    with trace:
                         result = await channels.deliver_slack(
                             {
                                 "webhook_url": (
@@ -1002,25 +1237,573 @@ class TestSentryRealSdk:
                     sentry_sdk.capture_message("dispatch check")
             sentry_sdk.flush()
         finally:
-            sentry_sdk.get_client().close()
-            sentry_sdk.get_global_scope().set_client(None)
+            _drop_client(sentry_sdk)
 
         assert result.success
         assert sent[0].url.host == _PINNED_IP
-        transactions = [
-            e.get_transaction_event() for e in transport.envelopes if e.get_transaction_event()
-        ]
         errors = [e.get_event() for e in transport.envelopes if e.get_event()]
-        assert len(transactions) == 1
         assert len(errors) == 1
-        transaction, error = transactions[0], errors[0]
-
-        assert "SECRET" not in repr(transaction)
-        assert transaction["request"]["headers"]["X-Z4J-Signature"] == _REDACTED
-        assert transaction["request"]["cookies"] == _REDACTED
-        (http_span,) = [s for s in transaction["spans"] if s.get("op") == "http.client"]
-        assert http_span["description"] == f"POST {_REDACTED_PINNED_URL}"
+        error = errors[0]
+        items = [item for env in transport.envelopes for item in env.items]
+        if sdk3:
+            # No log item: nothing scrubs a shipped log, so none is shipped.
+            assert [item.type for item in items if item.type == "log"] == []
+            spans = [s for item in items if item.type == "span" for s in item.payload.json["items"]]
+            assert len(spans) == 2
+            assert "SECRET" not in repr(spans)
+            (segment,) = [s for s in spans if s["is_segment"]]
+            signature = segment["attributes"]["http.request.header.x-z4j-signature"]
+            assert signature["value"] == _REDACTED
+            (http_span,) = [
+                s
+                for s in spans
+                if s["attributes"].get("sentry.op", {}).get("value") == "http.client"
+            ]
+            assert http_span["name"] == f"POST {_REDACTED_PINNED_URL}"
+        else:
+            transactions = [
+                e.get_transaction_event() for e in transport.envelopes if e.get_transaction_event()
+            ]
+            assert len(transactions) == 1
+            transaction = transactions[0]
+            assert "SECRET" not in repr(transaction)
+            assert transaction["request"]["headers"]["X-Z4J-Signature"] == _REDACTED
+            assert transaction["request"]["cookies"] == _REDACTED
+            (http_span,) = [s for s in transaction["spans"] if s.get("op") == "http.client"]
+            assert http_span["description"] == f"POST {_REDACTED_PINNED_URL}"
 
         assert "SECRET" not in repr(error)
         (crumb,) = [b for b in error["breadcrumbs"]["values"] if b.get("type") == "http"]
         assert crumb["data"]["url"] == _REDACTED_PINNED_URL
+
+    async def test_sampled_request_with_pii_on_ships_no_body_identity_or_log(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A sampled FastAPI request with ``send_default_pii`` on, which runs
+        a SQL query bound to the user's email and logs at INFO and at ERROR.
+        The body, the bound value, credentials and query token never leave
+        on either SDK line, the client address leaves no 3.x span,
+        and 3.x ships no Sentry log. The values are made at run time so the
+        stack trace's source lines cannot carry them. A log message's own
+        text is not this test's subject: both lines treat it alike."""
+        sentry_sdk = pytest.importorskip("sentry_sdk")
+        from sentry_sdk.integrations.fastapi import FastApiIntegration
+        from sentry_sdk.integrations.logging import LoggingIntegration
+        from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
+        from sentry_sdk.integrations.starlette import StarletteIntegration
+        from sentry_sdk.transport import Transport
+        from sqlalchemy import create_engine, text
+
+        sdk3 = int(sentry_sdk.VERSION.split(".", 1)[0]) >= 3
+        password = "pw-" + secrets.token_hex(8)
+        email = "u-" + secrets.token_hex(6) + "@example.com"
+        bearer = "bearer-" + secrets.token_hex(8)
+        cookie = "cookie-" + secrets.token_hex(8)
+        query_token = "qt-" + secrets.token_hex(8)
+        client_ip = f"203.0.113.{secrets.randbelow(200) + 20}"
+        forwarded_ip = f"198.51.100.{secrets.randbelow(200) + 20}"
+        never_sent = (password, email, bearer, cookie, query_token)
+
+        class _CapturingTransport(Transport):
+            def __init__(self) -> None:
+                super().__init__(None)
+                self.envelopes: list[Any] = []
+
+            def capture_envelope(self, envelope: Any) -> None:
+                self.envelopes.append(envelope)
+
+        transport = _CapturingTransport()
+        real_init = sentry_sdk.init
+
+        def _init(**kwargs: Any) -> Any:
+            # 3.x brings its own LoggingIntegration through init_sentry; 2.x
+            # relies on the default one, switched on here because the
+            # default integrations are off to keep the test hermetic.
+            integrations = kwargs.pop("integrations", None) or [LoggingIntegration()]
+            return real_init(
+                **kwargs,
+                transport=transport,
+                integrations=[
+                    *integrations,
+                    StarletteIntegration(),
+                    FastApiIntegration(),
+                    SqlalchemyIntegration(),
+                ],
+                default_integrations=False,
+                auto_enabling_integrations=False,
+            )
+
+        app = FastAPI()
+        request_log = logging.getLogger("z4j.brain.test.sentry")
+        engine = create_engine("sqlite://")
+
+        @app.post("/api/v1/auth/login")
+        async def login(request: Request) -> dict[str, str]:
+            body = await request.json()
+            with engine.connect() as connection:
+                found = connection.execute(text("SELECT :email"), {"email": body["email"]})
+                assert found.scalar_one() == email
+            request_log.info("sign-in attempt")
+            request_log.error("sign-in refused")
+            return {"status": "refused"}
+
+        monkeypatch.setattr(sentry_sdk, "init", _init)
+        settings = SimpleNamespace(
+            sentry_dsn=SecretStr("https://public@sentry.example.invalid/1"),
+            sentry_environment=None,
+            sentry_traces_sample_rate=1.0,
+            sentry_profiles_sample_rate=0.0,
+            sentry_send_default_pii=True,
+            environment="production",
+        )
+        try:
+            assert init_sentry(settings) is True
+            asgi = httpx.ASGITransport(app=app, client=(client_ip, 40000))
+            async with httpx.AsyncClient(
+                transport=asgi, base_url="https://brain.example.com"
+            ) as client:
+                response = await client.post(
+                    f"/api/v1/auth/login?token={query_token}",
+                    json={"email": email, "password": password},
+                    headers={
+                        "Authorization": f"Bearer {bearer}",
+                        "Cookie": f"z4j_session={cookie}",
+                        "X-Forwarded-For": forwarded_ip,
+                    },
+                )
+            sentry_sdk.flush()
+        finally:
+            _drop_client(sentry_sdk)
+            engine.dispose()
+
+        assert response.status_code == 200
+        items = [item for env in transport.envelopes for item in env.items]
+        shipped = [item.payload.json for item in items if item.payload.json is not None]
+        assert shipped, "nothing was captured"
+        # The query was recorded, only without its bound value.
+        assert any("SELECT ?" in repr(payload) for payload in shipped)
+        for payload in shipped:
+            for value in never_sent:
+                assert value not in repr(payload)
+        errors = [e.get_event() for e in transport.envelopes if e.get_event()]
+        assert len(errors) == 1
+        if sdk3:
+            assert [item.type for item in items if item.type == "log"] == []
+            spans = [s for item in items if item.type == "span" for s in item.payload.json["items"]]
+            (segment,) = [s for s in spans if s["is_segment"]]
+            assert segment["name"] == "/api/v1/auth/login"
+            for span in spans:
+                assert client_ip not in repr(span)
+                assert forwarded_ip not in repr(span)
+        else:
+            transactions = [
+                e.get_transaction_event() for e in transport.envelopes if e.get_transaction_event()
+            ]
+            assert len(transactions) == 1
+            assert transactions[0]["request"].get("data", _REDACTED) == _REDACTED
+
+    @pytest.mark.parametrize("send_default_pii", [False, True], ids=["pii-off", "pii-on"])
+    async def test_a_failed_statement_never_sends_its_bound_values(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        send_default_pii: bool,
+    ) -> None:
+        """An insert that breaks a unique constraint, left unhandled in a
+        FastAPI route and logged with ``log.exception`` elsewhere. Both error
+        events are sent; the values bound to the statement are in neither."""
+        sentry_sdk = pytest.importorskip("sentry_sdk")
+        from sentry_sdk.integrations.fastapi import FastApiIntegration
+        from sentry_sdk.integrations.logging import LoggingIntegration
+        from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
+        from sentry_sdk.integrations.starlette import StarletteIntegration
+        from sentry_sdk.transport import Transport
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.pool import StaticPool
+
+        # The checks look for the random part: on the old code a URL pass
+        # percent-encoded the ``@`` of the whole address, hiding a leak.
+        email_id = secrets.token_hex(6)
+        email = "u-" + email_id + "@example.com"
+        note = "note-" + secrets.token_hex(8)
+
+        class _CapturingTransport(Transport):
+            def __init__(self) -> None:
+                super().__init__(None)
+                self.envelopes: list[Any] = []
+
+            def capture_envelope(self, envelope: Any) -> None:
+                self.envelopes.append(envelope)
+
+        transport = _CapturingTransport()
+        real_init = sentry_sdk.init
+
+        def _init(**kwargs: Any) -> Any:
+            integrations = kwargs.pop("integrations", None) or [LoggingIntegration()]
+            return real_init(
+                **kwargs,
+                transport=transport,
+                integrations=[
+                    *integrations,
+                    StarletteIntegration(),
+                    FastApiIntegration(),
+                    SqlalchemyIntegration(),
+                ],
+                default_integrations=False,
+                auto_enabling_integrations=False,
+            )
+
+        engine = create_engine("sqlite://", poolclass=StaticPool)
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE users (email TEXT UNIQUE, note TEXT)"))
+            connection.execute(text("INSERT INTO users VALUES (:email, 'first')"), {"email": email})
+
+        def insert_again() -> None:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("INSERT INTO users (email, note) VALUES (:email, :note)"),
+                    {"email": email, "note": note},
+                )
+
+        app = FastAPI()
+        failure_log = logging.getLogger("z4j.brain.test.sentry")
+
+        @app.post("/api/v1/users")
+        async def create_user() -> dict[str, str]:
+            insert_again()
+            return {"status": "created"}
+
+        monkeypatch.setattr(sentry_sdk, "init", _init)
+        settings = SimpleNamespace(
+            sentry_dsn=SecretStr("https://public@sentry.example.invalid/1"),
+            sentry_environment=None,
+            sentry_traces_sample_rate=1.0,
+            sentry_profiles_sample_rate=0.0,
+            sentry_send_default_pii=send_default_pii,
+            environment="production",
+        )
+        try:
+            assert init_sentry(settings) is True
+            asgi = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(
+                transport=asgi, base_url="https://brain.example.com"
+            ) as client:
+                response = await client.post("/api/v1/users")
+            try:
+                insert_again()
+            except Exception:
+                failure_log.exception("user insert failed")
+            sentry_sdk.flush()
+        finally:
+            _drop_client(sentry_sdk)
+            engine.dispose()
+
+        assert response.status_code == 500
+        errors = [e.get_event() for e in transport.envelopes if e.get_event()]
+        assert len(errors) == 2
+        for error in errors:
+            values = error["exception"]["values"]
+            assert any("UNIQUE constraint failed" in str(v.get("value")) for v in values)
+        items = [item for env in transport.envelopes for item in env.items]
+        for item in items:
+            shipped = repr(item.payload.json) if item.payload.json is not None else ""
+            assert email_id not in shipped
+            assert note not in shipped
+
+    def test_a_sentry_log_is_never_sent_on_sdk3(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """sentry-sdk 3 sends what ``sentry_sdk.logger`` records as a Sentry
+        log, which no hook here scrubs; ``before_send_log`` drops it."""
+        sentry_sdk = pytest.importorskip("sentry_sdk")
+        if int(sentry_sdk.VERSION.split(".", 1)[0]) < 3:
+            pytest.skip("sentry-sdk 2 has no Sentry logs on by default")
+        from sentry_sdk.transport import Transport
+
+        token = "tok-" + secrets.token_hex(8)
+
+        class _CapturingTransport(Transport):
+            def __init__(self) -> None:
+                super().__init__(None)
+                self.envelopes: list[Any] = []
+
+            def capture_envelope(self, envelope: Any) -> None:
+                self.envelopes.append(envelope)
+
+        transport = _CapturingTransport()
+        real_init = sentry_sdk.init
+        monkeypatch.setattr(
+            sentry_sdk,
+            "init",
+            lambda **kwargs: real_init(**kwargs, transport=transport, default_integrations=False),
+        )
+        settings = SimpleNamespace(
+            sentry_dsn=SecretStr("https://public@sentry.example.invalid/1"),
+            sentry_environment=None,
+            sentry_traces_sample_rate=0.0,
+            sentry_profiles_sample_rate=0.0,
+            sentry_send_default_pii=False,
+            environment="production",
+        )
+        try:
+            assert init_sentry(settings) is True
+            sentry_sdk.logger.info(f"dispatch token={token}")
+            sentry_sdk.capture_message("a log was recorded")
+            sentry_sdk.flush()
+        finally:
+            _drop_client(sentry_sdk)
+
+        items = [item for env in transport.envelopes for item in env.items]
+        # The event proves the client sent; the log never joins it.
+        assert [item.type for item in items if item.type == "event"] == ["event"]
+        assert [item.type for item in items if item.type == "log"] == []
+        assert token not in repr([item.payload.json for item in items])
+
+
+def test_a_per_version_run_imports_the_version_it_names() -> None:
+    """CI runs this file once per sentry-sdk line and names the line in
+    ``Z4J_EXPECT_SENTRY_SDK``. The real-SDK tests skip when the import
+    fails, which would leave that run green; this test fails instead."""
+    expected = os.environ.get("Z4J_EXPECT_SENTRY_SDK")
+    if not expected:
+        pytest.skip("not a per-version sentry-sdk run")
+    import sentry_sdk
+
+    assert expected == sentry_sdk.VERSION
+
+
+def _installed_sdk_major() -> int:
+    sentry_sdk = pytest.importorskip("sentry_sdk")
+    return int(sentry_sdk.VERSION.split(".", 1)[0])
+
+
+class TestSdkOptions:
+    """The keyword set ``init_sentry`` hands the SDK for each SDK line."""
+
+    def _settings(self, *, pii: bool = False, profiles: float = 0.25) -> SimpleNamespace:
+        return SimpleNamespace(
+            sentry_traces_sample_rate=0.5,
+            sentry_profiles_sample_rate=profiles,
+            sentry_send_default_pii=pii,
+        )
+
+    def test_every_option_is_one_the_installed_sdk_accepts(self) -> None:
+        """3.0 raises ``TypeError: Unknown option`` for a removed option and
+        init_sentry then runs without Sentry; the SDK's own table of options
+        is the oracle, so the next removal fails here before it fails a
+        deployment."""
+        pytest.importorskip("sentry_sdk")
+        from sentry_sdk.consts import DEFAULT_OPTIONS
+
+        major = _installed_sdk_major()
+        for pii in (False, True):
+            options = sentry_mod._sdk_options(
+                self._settings(pii=pii),
+                major=major,
+                dsn="https://abc@sentry.example.com/42",
+                environment="x",
+                release=None,
+            )
+            unknown = sorted(set(options) - set(DEFAULT_OPTIONS))
+            assert unknown == []
+
+    def test_legacy_options_keep_their_meaning(self) -> None:
+        options = sentry_mod._sdk_options(
+            self._settings(pii=True),
+            major=2,
+            dsn="d",
+            environment=None,
+            release=None,
+        )
+        assert options["profiles_sample_rate"] == 0.25
+        assert options["send_default_pii"] is True
+        assert options["include_local_variables"] is False
+        assert options["before_send"] is scrub_event
+        assert options["before_send_transaction"] is scrub_event
+        assert "integrations" not in options
+
+    def test_v3_options_carry_every_hook_and_default(self) -> None:
+        if _installed_sdk_major() < 3:
+            pytest.skip("builds the 3.x LoggingIntegration")
+        options = sentry_mod._sdk_options(
+            self._settings(),
+            major=3,
+            dsn="d",
+            environment=None,
+            release=None,
+        )
+        assert options["before_send"] is scrub_event
+        assert options["before_send_span"] is sentry_mod.scrub_span
+        assert options["profile_session_sample_rate"] == 0.25
+        assert options["profile_lifecycle"] == "trace"
+        collection = options["data_collection"]
+        assert collection["stack_frame_variables"] is False
+        assert collection["user_info"] is False
+        assert collection["cookies"] == {"mode": "off"}
+        assert collection["http_bodies"] == []
+        assert collection["graphql"] == {"document": False, "variables": False}
+        assert options["before_send_log"]({"body": "token=x"}, {}) is None
+        (logging_integration,) = options["integrations"]
+        assert logging_integration._event_handler.level == logging.ERROR
+        assert logging_integration._breadcrumb_handler.level == logging.INFO
+
+    def test_v3_operator_opt_in_to_pii_lifts_only_the_pii_limits(self) -> None:
+        if _installed_sdk_major() < 3:
+            pytest.skip("builds the 3.x LoggingIntegration")
+        options = sentry_mod._sdk_options(
+            self._settings(pii=True),
+            major=3,
+            dsn="d",
+            environment=None,
+            release=None,
+        )
+        # Bodies and SQL parameters stay off: the 2.x path sends neither
+        # with PII on either.
+        assert options["data_collection"] == {
+            "stack_frame_variables": False,
+            "http_bodies": [],
+            "database_query_data": False,
+        }
+
+    def test_sdk_major_reads_the_version_and_defaults_to_the_legacy_line(self) -> None:
+        assert sentry_mod._sdk_major(SimpleNamespace(VERSION="3.0.0")) == 3
+        assert sentry_mod._sdk_major(SimpleNamespace(VERSION="2.73.0")) == 2
+        assert sentry_mod._sdk_major(SimpleNamespace()) == 2
+        assert sentry_mod._sdk_major(SimpleNamespace(VERSION="dev")) == 2
+
+
+class TestScrubSpan:
+    def test_name_url_and_header_attributes_are_scrubbed(self) -> None:
+        span = {
+            "name": "POST https://hooks.slack.com/services/T0ABC/B0DEF/SECRETSLACKPATH",
+            "attributes": {
+                "url.full": "https://brain.example.com/x?token=SECRETQUERY",
+                "http.request.header.authorization": ["Bearer SECRETBEARER"],
+                "http.request.header.x-z4j-signature": "SECRETSIGNATURE",
+                "http.response.header.set-cookie": "SECRETCOOKIE",
+                "http.request.header.accept": "application/json",
+                "sentry.op": "http.client",
+                "api_key": "SECRETKEY",
+            },
+        }
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+        assert out["attributes"]["http.request.header.accept"] == "application/json"
+        assert out["attributes"]["sentry.op"] == "http.client"
+
+    def test_a_root_span_segment_name_is_scrubbed_like_its_name(self) -> None:
+        """A root span's name is repeated as ``sentry.segment.name``."""
+        url = "https://hooks.slack.com/services/T0ABC/B0DEF/SECRETSLACKPATH"
+        span = {
+            "name": f"POST {url}",
+            "attributes": {
+                "sentry.segment.name": f"POST {url}",
+                "sentry.description": f"POST {url}?token=SECRETQUERY",
+                "process.command_args": ["z4j", f"--hook={url}"],
+            },
+        }
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+        assert out["attributes"]["sentry.segment.name"].startswith("POST https://hooks.slack.com/")
+
+    def test_bodies_and_the_users_identity_are_stripped_as_on_the_legacy_path(self) -> None:
+        span = {
+            "name": "/api/v1/auth/login",
+            "attributes": {
+                "http.request.body.data": '{"email": "SECRETUSER@x", "password": "SECRETPW"}',
+                "http.response.body.data": "SECRETRESPONSE",
+                "user.email": "SECRETUSER@x",
+                "user.name": "SECRETNAME",
+                "user.username": "SECRETNAME",
+                "user.ip_address": "198.51.100.7",
+                "client.address": "198.51.100.7",
+                "user.id": "0b8f6c1e",
+                "http.route": "/api/v1/auth/login",
+            },
+        }
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+        assert "198.51.100.7" not in repr(out)
+        assert out["attributes"]["user.id"] == "0b8f6c1e"
+        assert out["attributes"]["http.route"] == "/api/v1/auth/login"
+
+    def test_a_url_fragment_is_dropped_as_attribute_and_from_the_url(self) -> None:
+        span = {
+            "name": "POST https://brain.example.com/callback#access_token=SECRETNAME",
+            "attributes": {
+                "url.fragment": "access_token=SECRETFRAGMENT",
+                "url.full": "https://brain.example.com/callback#access_token=SECRETFULL",
+            },
+        }
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+        assert out["attributes"]["url.fragment"] == "[REDACTED by z4j]"
+        assert out["attributes"]["url.full"] == "https://brain.example.com/callback"
+        assert out["name"] == "POST https://brain.example.com/callback"
+
+    def test_a_path_that_looks_redacted_does_not_shield_the_query(self) -> None:
+        url = "https://brain.example.com/[REDACTED/x?token=SECRETQUERY"
+        span = {
+            "name": f"POST {url}",
+            "attributes": {"sentry.segment.name": f"POST {url}", "url.full": url},
+        }
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+        assert out["name"].startswith("POST https://brain.example.com/[REDACTED/x?token=")
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "https://brain.example.com/x?token=SECRETQUERY/[REDACTED by z4j]",
+            "https://hooks.slack.com/services/T0ABC/B0DEF/SECRETSLACKPATH/[REDACTED by z4j]",
+            "https://user:SECRETPASSWORD@hooks.slack.com/[REDACTED by z4j]",
+            "https://user:SECRETPASSWORD@hooks.slack.com/[redacted by z4j]",
+        ],
+    )
+    def test_text_shaped_like_the_marker_does_not_shield_a_url(self, text: str) -> None:
+        span = {"name": "dispatch", "attributes": {"note": text}}
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+
+    def test_a_webhook_url_is_redacted_once(self) -> None:
+        """The marker a webhook URL becomes is left as it is on a second pass."""
+        url = "https://hooks.slack.com/services/T0ABC/B0DEF/SECRETSLACKPATH"
+        span = {"name": f"POST {url}", "attributes": {"url.full": url, "note": f"to {url} done"}}
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+        assert out["name"] == "POST https://hooks.slack.com/[REDACTED by z4j]"
+        assert out["attributes"]["url.full"] == "https://hooks.slack.com/[REDACTED by z4j]"
+        assert out["attributes"]["note"] == "to https://hooks.slack.com/[REDACTED by z4j] done"
+
+    def test_a_url_that_cannot_be_parsed_takes_its_whole_value(self) -> None:
+        """``_scrub_url`` returns an unparseable URL unchanged, so on a span
+        the value that holds one is replaced whole."""
+        broken = "https://[2001:db8::1/cb?token=SECRETQUERY"
+        span = {
+            "name": f"GET {broken}",
+            "attributes": {
+                "url.full": broken,
+                "sentry.segment.name": f"GET {broken}",
+                "http.route": "/cb",
+            },
+        }
+        out = sentry_mod.scrub_span(span, {})
+        assert "SECRET" not in repr(out)
+        assert out["name"] == "[REDACTED by z4j]"
+        assert out["attributes"]["url.full"] == "[REDACTED by z4j]"
+        assert out["attributes"]["http.route"] == "/cb"
+
+    def test_a_failing_scrub_ships_an_empty_span_not_the_original(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The SDK keeps the original span when the hook raises; the hook
+        must never raise, and what it returns instead carries nothing."""
+
+        def boom(_data: Any) -> None:
+            raise RuntimeError("scrub failed")
+
+        monkeypatch.setattr(sentry_mod, "_scrub_url_data", boom)
+        out = sentry_mod.scrub_span(
+            {"name": "POST https://h/SECRET", "attributes": {"url.full": "https://h/SECRET"}},
+            {},
+        )
+        assert out == {"name": _REDACTED, "attributes": {}}

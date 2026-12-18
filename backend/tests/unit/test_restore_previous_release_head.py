@@ -7,6 +7,7 @@ therefore contract tests, not previous-binary compatibility evidence.
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -361,6 +362,130 @@ def test_previous_release_head_schema_contract_covers_supported_majors() -> None
     assert postgres_restore_module._SCHEMA_DEFINITIONS_DIGESTS_BY_HEAD[_PREVIOUS_RELEASE_HEAD] is (
         previous
     )
+
+
+_AUDIT_CHECK = (
+    "CONSTRAINT ck_audit_log_ck_audit_log_boundary_f_markers CHECK "
+    "((((legacy_frozen = false) AND (hmac_version = 2) AND (hmac_key_id IS NOT NULL) "
+    "AND (row_hmac IS NOT NULL) AND (legacy_integrity_class IS NULL) AND (legacy_origin IS NULL) "
+    "AND (chain_generation IS NOT NULL)) OR ((legacy_frozen = true) AND (chain_generation IS NULL) "
+    "AND ((legacy_origin)::text = ANY {}) AND ((((legacy_integrity_class)::text = ANY {}) "
+    "AND (hmac_version = 1) AND (hmac_key_id IS NOT NULL) AND (row_hmac IS NOT NULL)) "
+    "OR (((legacy_integrity_class)::text = 'legacy-unsigned'::text) AND (hmac_version IS NULL) "
+    "AND (hmac_key_id IS NULL) AND (row_hmac IS NULL)) OR "
+    "(((legacy_integrity_class)::text = ANY {}) AND ((hmac_version IS NULL) OR (hmac_version = 1)) "
+    "AND (hmac_key_id IS NULL) AND (row_hmac IS NOT NULL))))))"
+)
+_CONTROL_INDEX = (
+    "CREATE UNIQUE INDEX uq_schedule_external_control_unresolved "
+    "ON public.schedule_external_control_operations USING btree (stream_id) "
+    "WHERE ((status)::text = {});"
+)
+_STATUS_ARRAY = (
+    "ANY ((ARRAY['PENDING'::character varying, 'CLAIMED'::character varying, "
+    "'AMBIGUOUS'::character varying])::text[])"
+)
+_RELOADED_STATUS_ARRAY = (
+    "ANY (ARRAY[('PENDING'::character varying)::text, ('CLAIMED'::character varying)::text, "
+    "('AMBIGUOUS'::character varying)::text])"
+)
+
+
+def _check_dump_digest(
+    monkeypatch: pytest.MonkeyPatch, kind: str, line: str, expected: str
+) -> None:
+    dump = f"-- Name: fixture; Type: {kind}; Schema: public; Owner: app\n    {line}\n"
+    result = subprocess.CompletedProcess([], 0, stdout=dump.encode(), stderr=b"")
+    monkeypatch.setattr(postgres_restore_module, "_run_identity_bound", lambda *a, **kw: result)
+    digest = hashlib.sha256(f"{kind}|public|fixture\n{expected}\n".encode()).hexdigest()
+    observed = postgres_restore_module._inspect_schema_definitions(
+        _TOOL, _ARCHIVE, expected_digest=digest
+    )
+    assert observed == digest
+
+
+def test_dump_constraint_with_multiple_arrays(monkeypatch: pytest.MonkeyPatch) -> None:
+    arrays = (
+        (
+            "audit-log:preparation-v1",
+            "fork-quarantine:audit-log-v1-15",
+            "fork-quarantine:audit-log-v1-api-key-16",
+        ),
+        ("legacy-linked-verified", "legacy-standalone-verified", "legacy-fork-verified"),
+        ("legacy-invalid", "legacy-unverifiable-key-unavailable"),
+    )
+    original = []
+    reloaded = []
+    for values in arrays:
+        literals = [f"'{value}'::character varying" for value in values]
+        original.append("((ARRAY[" + ", ".join(literals) + "])::text[])")
+        reloaded.append("(ARRAY[" + ", ".join(f"({item})::text" for item in literals) + "])")
+    migrated = _AUDIT_CHECK.format(*original)
+    mixed = _AUDIT_CHECK.format(original[0], *reloaded[1:])
+    _check_dump_digest(monkeypatch, "TABLE", migrated, migrated)
+    _check_dump_digest(monkeypatch, "TABLE", _AUDIT_CHECK.format(*reloaded), migrated)
+    _check_dump_digest(monkeypatch, "TABLE", mixed, migrated)
+
+
+@pytest.mark.parametrize(
+    ("migrated", "reloaded"),
+    [
+        pytest.param(
+            _CONTROL_INDEX.format(_STATUS_ARRAY),
+            _CONTROL_INDEX.format(_RELOADED_STATUS_ARRAY),
+            id="partial-unique-index",
+        ),
+        pytest.param(
+            "CREATE INDEX ix_open ON public.jobs USING btree (id) WHERE ((status)::text <> "
+            "ALL ((ARRAY['can''t, stop'::character varying, 'done'::character varying])::text[]));",
+            "CREATE INDEX ix_open ON public.jobs USING btree (id) WHERE ((status)::text <> "
+            "ALL (ARRAY[('can''t, stop'::character varying)::text, "
+            "('done'::character varying)::text]));",
+            id="all-doubled-quote",
+        ),
+    ],
+)
+def test_dump_array_casts_keep_migration_digest(
+    monkeypatch: pytest.MonkeyPatch, migrated: str, reloaded: str
+) -> None:
+    _check_dump_digest(monkeypatch, "INDEX", migrated, migrated)
+    _check_dump_digest(monkeypatch, "INDEX", reloaded, migrated)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        _RELOADED_STATUS_ARRAY.replace("CLAIMED", "OTHER"),
+        "ANY (ARRAY[('CLAIMED'::character varying)::text, ('PENDING'::character varying)::text, "
+        "('AMBIGUOUS'::character varying)::text])",
+        _RELOADED_STATUS_ARRAY.replace("('CLAIMED'::character varying)::text, ", ""),
+        _RELOADED_STATUS_ARRAY.replace("ANY", "ALL"),
+    ],
+    ids=["literal", "order", "missing", "operator"],
+)
+def test_dump_array_changes_are_refused(monkeypatch: pytest.MonkeyPatch, changed: str) -> None:
+    expected = _CONTROL_INDEX.format(_STATUS_ARRAY)
+    with pytest.raises(DatabaseRestoreRefused, match="static schema definitions"):
+        _check_dump_digest(monkeypatch, "INDEX", _CONTROL_INDEX.format(changed), expected)
+
+
+@pytest.mark.parametrize(
+    ("kind", "line"),
+    [
+        ("INDEX", _CONTROL_INDEX.format(_RELOADED_STATUS_ARRAY.replace("::text", "", 1))),
+        ("INDEX", _CONTROL_INDEX.format(_RELOADED_STATUS_ARRAY.replace(" varying", "", 1))),
+        ("TABLE", "CONSTRAINT ck_text CHECK (s = 'ANY (ARRAY[(''::character varying)::text])')"),
+        ("TABLE", "CONSTRAINT ck_text CHECK (s = $tag$" + _RELOADED_STATUS_ARRAY + "$tag$)"),
+        ("INDEX", f"CREATE INDEX ix ON public.jobs (((status)::text = {_RELOADED_STATUS_ARRAY}));"),
+        ("TABLE", f"SELECT (status)::text = {_RELOADED_STATUS_ARRAY};"),
+        ("FUNCTION", _CONTROL_INDEX.format(_RELOADED_STATUS_ARRAY)),
+    ],
+    ids=["cast", "type", "quoted", "dollar", "index-key", "other-line", "function"],
+)
+def test_other_dump_text_hashes_verbatim(
+    monkeypatch: pytest.MonkeyPatch, kind: str, line: str
+) -> None:
+    _check_dump_digest(monkeypatch, kind, line, line)
 
 
 def test_archive_source_head_accepts_the_previous_release_head(
