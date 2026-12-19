@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-17T18:16:09Z",
-  "generated_by": "z4j@1.13.3",
+  "generated_at": "2026-12-18T04:57:00Z",
+  "generated_by": "z4j@1.13.4",
   "canonical_url": "https://raw.githubusercontent.com/z4jdev/z4j/main/versions.json",
   "packages": {
-    "z4j": "1.13.3",
+    "z4j": "1.13.4",
     "z4j-apscheduler": "1.13.0",
     "z4j-arq": "1.13.0",
     "z4j-arqcron": "1.13.0",
@@ -17,11 +17,11 @@
     "z4j-dramatiq": "1.13.0",
     "z4j-fastapi": "1.13.0",
     "z4j-flask": "1.13.0",
-    "z4j-huey": "1.13.0",
+    "z4j-huey": "1.13.1",
     "z4j-hueyperiodic": "1.13.0",
-    "z4j-rq": "1.13.0",
+    "z4j-rq": "1.13.1",
     "z4j-rqscheduler": "1.13.0",
-    "z4j-scheduler": "1.13.2",
+    "z4j-scheduler": "1.13.3",
     "z4j-taskiq": "1.13.0",
     "z4j-taskiqscheduler": "1.13.0"
   }

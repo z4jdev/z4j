@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.13.4 (2026-12-18)
+
+- The Docker image and the deployment payload in the source distribution
+  carry `z4j-scheduler` 1.13.3, whose commands take every secret from an
+  environment variable or a file and warn when one is typed on the command
+  line. The brain is unchanged.
+
 ## 1.13.3 (2026-12-17)
 
 - A PostgreSQL database that was restored once can be backed up and restored
